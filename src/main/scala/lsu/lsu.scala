@@ -47,7 +47,7 @@ import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.rocket
 import freechips.rocketchip.tilelink._
-import freechips.rocketchip.util.Str
+import freechips.rocketchip.util.{Str, PlusArg}
 
 import boom.common._
 import boom.exu.{BrUpdateInfo, Exception, FuncUnitResp, CommitSignals, ExeUnitResp}
@@ -215,7 +215,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   //RegInit and not just Reg? Because on reset i want all flags to be false reg would give random initialisation 
   val ldq_safe_wb_pending = RegInit(VecInit(Seq.fill(numLdqEntries)(false.B)))
   // wire, no memory accross cycles- takes effect immediately in the same cycle
-  val safe_load_enabled   = WireInit(true.B)
+  // pass +safe_load_enabled=1 on the simulator command line to enable at runtime
+  val safe_load_enabled   = PlusArg("safe_load_enabled", default=0, "Defer load writebacks to ROB-head commit time (0=off 1=on)") =/= 0.U
 
 
 
@@ -1492,7 +1493,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       {
         ldq(i).valid              := false.B
         ldq(i).bits.addr.valid    := false.B
-        ldq_safe_wb_pending(i)    := false.B
+        when (safe_load_enabled) { ldq_safe_wb_pending(i) := false.B }
       }
     }
   }
@@ -1702,7 +1703,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       ldq(i).valid           := false.B
       ldq(i).bits.addr.valid := false.B
       ldq(i).bits.executed   := false.B
-      ldq_safe_wb_pending(i) := false.B
+      when (safe_load_enabled) { ldq_safe_wb_pending(i) := false.B }
     }
   }
 
