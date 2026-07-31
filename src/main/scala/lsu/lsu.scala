@@ -183,6 +183,9 @@ class LDQEntry(implicit p: Parameters) extends BoomBundle()(p)
   val forward_stq_idx     = UInt(stqAddrSz.W) // Which store did we get the store-load forward from?
 
   val debug_wb_data       = UInt(xLen.W)
+
+  val slh_pending         = Bool()       // SLH: deferred writeback waiting for ROB-head commit
+  val slh_data            = UInt(xLen.W) // SLH: load result held until ROB-head writeback
 }
 
 class STQEntry(implicit p: Parameters) extends BoomBundle()(p)
@@ -208,7 +211,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   val ldq = Reg(Vec(numLdqEntries, Valid(new LDQEntry)))
   val stq = Reg(Vec(numStqEntries, Valid(new STQEntry)))
 
-  // Safe-load - delay signals 
+ /* Safe-load - delay signals 
   // LDQ is circular buffer of fixed size
   val ldq_data_to_commit  = Reg(Vec(numLdqEntries, UInt(xLen.W)))
   // parallel vec of bools to indicate if waiting wb after getting the cache response 
@@ -216,6 +219,10 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   val ldq_safe_wb_pending = RegInit(VecInit(Seq.fill(numLdqEntries)(false.B)))
   // wire, no memory accross cycles- takes effect immediately in the same cycle
   // pass +safe_load_enabled=1 on the simulator command line to enable at runtime
+  // wire, no memory accross cycles- takes effect immediately in the same cycle
+  // pass +safe_load_enabled=1 on the simulator command line to enable at runtime
+*/
+  
   val safe_load_enabled   = PlusArg("safe_load_enabled", default=0, "Defer load writebacks to ROB-head commit time (0=off 1=on)") =/= 0.U
 
 
@@ -322,6 +329,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       ldq(ld_enq_idx).bits.order_fail      := false.B
       ldq(ld_enq_idx).bits.observed        := false.B
       ldq(ld_enq_idx).bits.forward_std_val := false.B
+      ldq(ld_enq_idx).bits.slh_pending     := false.B
 
       assert (ld_enq_idx === io.core.dis_uops(w).bits.ldq_idx, "[lsu] mismatch enq load tag.")
       assert (!ldq(ld_enq_idx).valid, "[lsu] Enqueuing uop is overwriting ldq entries")
@@ -1294,7 +1302,10 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     io.core.exe(w).fresp.bits  := DontCare
   }
 
-  val dmem_resp_fired = WireInit(widthMap(w => false.B))
+  val dmem_resp_fired    = WireInit(widthMap(w => false.B))
+  // true when port 0 is doing an immediate STQ-forward writeback this cycle;
+  // prevents the deferred WB from clobbering it (Chisel last-write-wins)
+  val stq_forward_fired  = WireInit(false.B)
 
   for (w <- 0 until memWidth) {
     // Handle nacks
@@ -1340,8 +1351,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
 
         // no writeback into the iresp integer register file
         when (safe_load_enabled ) {
-          ldq_data_to_commit(ldq_idx)  := io.dmem.resp(w).bits.data
-          ldq_safe_wb_pending(ldq_idx) := true.B
+          ldq(ldq_idx).bits.slh_data        := io.dmem.resp(w).bits.data
+          ldq(ldq_idx).bits.slh_pending     := true.B
           ldq(ldq_idx).bits.succeeded  := true.B
           //because the ROB needs to know the memory 
           //access is done in order to eventually move this load to the head
@@ -1395,8 +1406,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       when (data_ready && live) {
         when (safe_load_enabled ) {
           //  defer store-forwarded data to ROB-head time
-          ldq_data_to_commit(f_idx)        := loadgen.data // comes vrom stq not cache 
-          ldq_safe_wb_pending(f_idx)       := true.B
+          ldq(f_idx).bits.slh_data         := loadgen.data // comes vrom stq not cache 
+          ldq(f_idx).bits.slh_pending      := true.B
           ldq(f_idx).bits.succeeded        := true.B
           //these record which STQ entry forwarded the data for memory ordering checks 
           //uses this information later to verify that the forwarding was legal 
@@ -1405,6 +1416,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
           ldq(f_idx).bits.forward_stq_idx  := wb_forward_stq_idx(w)
           ldq(f_idx).bits.debug_wb_data    := loadgen.data
         } .otherwise {
+          if (w == 0) { stq_forward_fired := true.B }
           io.core.exe(w).iresp.valid       := (forward_uop.dst_rtype === RT_FIX)
           io.core.exe(w).fresp.valid       := (forward_uop.dst_rtype === RT_FLT)
           io.core.exe(w).iresp.bits.uop    := forward_uop
@@ -1440,18 +1452,19 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   when (safe_load_enabled                      &&
         io.core.commit_load_at_rob_head        && // the instruction at the ROB head is a load and it's ready to commit
         ldq(ldq_head).valid                    && // the LDQ entry at the head is actually valid  and occupied
-        ldq_safe_wb_pending(ldq_head)          &&
-        !dmem_resp_fired(0)) { // only fire the deferred writeback if no cache response is using port 0 this cycle
+        ldq(ldq_head).bits.slh_pending         &&
+        !dmem_resp_fired(0)                    && // no cache response on port 0 this cycle
+        !stq_forward_fired) {                     // no immediate STQ-forward writeback on port 0 this cycle
     val safe_uop   = ldq(ldq_head).bits.uop
     val do_iresp   = safe_uop.dst_rtype === RT_FIX
     val do_fresp   = safe_uop.dst_rtype === RT_FLT
     io.core.exe(0).iresp.valid     := do_iresp
     io.core.exe(0).iresp.bits.uop  := safe_uop
-    io.core.exe(0).iresp.bits.data := ldq_data_to_commit(ldq_head)
+    io.core.exe(0).iresp.bits.data := ldq(ldq_head).bits.slh_data
     io.core.exe(0).fresp.valid     := do_fresp
     io.core.exe(0).fresp.bits.uop  := safe_uop
-    io.core.exe(0).fresp.bits.data := ldq_data_to_commit(ldq_head)
-    ldq_safe_wb_pending(ldq_head)  := false.B
+    io.core.exe(0).fresp.bits.data := ldq(ldq_head).bits.slh_data
+    ldq(ldq_head).bits.slh_pending := false.B
   }
 
 
@@ -1493,7 +1506,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       {
         ldq(i).valid              := false.B
         ldq(i).bits.addr.valid    := false.B
-        when (safe_load_enabled) { ldq_safe_wb_pending(i) := false.B }
+        when (safe_load_enabled) { ldq(i).bits.slh_pending := false.B }
       }
     }
   }
@@ -1703,7 +1716,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       ldq(i).valid           := false.B
       ldq(i).bits.addr.valid := false.B
       ldq(i).bits.executed   := false.B
-      when (safe_load_enabled) { ldq_safe_wb_pending(i) := false.B }
+      when (safe_load_enabled) { ldq(i).bits.slh_pending := false.B }
     }
   }
 
