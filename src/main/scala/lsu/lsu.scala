@@ -211,17 +211,6 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   val ldq = Reg(Vec(numLdqEntries, Valid(new LDQEntry)))
   val stq = Reg(Vec(numStqEntries, Valid(new STQEntry)))
 
- /* Safe-load - delay signals 
-  // LDQ is circular buffer of fixed size
-  val ldq_data_to_commit  = Reg(Vec(numLdqEntries, UInt(xLen.W)))
-  // parallel vec of bools to indicate if waiting wb after getting the cache response 
-  //RegInit and not just Reg? Because on reset i want all flags to be false reg would give random initialisation 
-  val ldq_safe_wb_pending = RegInit(VecInit(Seq.fill(numLdqEntries)(false.B)))
-  // wire, no memory accross cycles- takes effect immediately in the same cycle
-  // pass +safe_load_enabled=1 on the simulator command line to enable at runtime
-  // wire, no memory accross cycles- takes effect immediately in the same cycle
-  // pass +safe_load_enabled=1 on the simulator command line to enable at runtime
-*/
   
   val safe_load_enabled   = PlusArg("safe_load_enabled", default=0, "Defer load writebacks to ROB-head commit time (0=off 1=on)") =/= 0.U
 

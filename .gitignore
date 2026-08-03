@@ -8,3 +8,5 @@ lib
 .nfs*
 .metals/
 .vscode/
+tests/*.o
+tests/*.riscv
