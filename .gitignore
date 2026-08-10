@@ -10,3 +10,8 @@ lib
 .vscode/
 tests/*.o
 tests/*.riscv
+tests/*.S
+!tests/test_ld_cache.S
+!tests/test_ld_stq.S
+!tests/test_safe_cache.S
+!tests/test_safe_stq.S

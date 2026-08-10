@@ -131,6 +131,7 @@ object JmpRRdDecode extends RRdDecodeConstants
 
 /**
  * Multiply divider register read constants
+ * Different instruction types read their operands from completely different places.
  */
 object MulDivRRdDecode extends RRdDecodeConstants
 {
@@ -171,7 +172,8 @@ object MemRRdDecode extends RRdDecodeConstants
                                // |      |  |  use mem pipe              |         |         |     rf wen |
                                // |      |  |  |  alu fcn        wd/word?|         |         |     |      |
                                // |      |  |  |  |              |       |         |         |     |      |
-         BitPat(uopLD)    -> List(BR_N , N, N, Y, aluFn.FN_ADD , DW_XPR, OP1_RS1 , OP2_IMM , IS_I, REN_0, CSR.N),
+         BitPat(uopLD)      -> List(BR_N , N, N, Y, aluFn.FN_ADD , DW_XPR, OP1_RS1 , OP2_IMM , IS_I, REN_0, CSR.N),
+         BitPat(uopSAFE_LD) -> List(BR_N , N, N, Y, aluFn.FN_ADD , DW_XPR, OP1_RS1 , OP2_IMM , IS_I, REN_0, CSR.N),
          BitPat(uopSTA)   -> List(BR_N , N, N, Y, aluFn.FN_ADD , DW_XPR, OP1_RS1 , OP2_IMM , IS_S, REN_0, CSR.N),
          BitPat(uopSTD)   -> List(BR_N , N, N, Y, aluFn.FN_X   , DW_X  , OP1_RS1 , OP2_RS2 , IS_X, REN_0, CSR.N),
          BitPat(uopSFENCE)-> List(BR_N , N, N, Y, aluFn.FN_X   , DW_X  , OP1_RS1 , OP2_RS2 , IS_X, REN_0, CSR.N),
@@ -336,10 +338,12 @@ class RegisterReadDecode(supportedUnits: SupportedFuncUnits)(implicit p: Paramet
   io.rrd_uop.ctrl.imm_sel := rrd_cs.imm_sel
   io.rrd_uop.ctrl.op_fcn  := rrd_cs.op_fcn.asUInt
   io.rrd_uop.ctrl.fcn_dw  := rrd_cs.fcn_dw.asBool
-  io.rrd_uop.ctrl.is_load := io.rrd_uop.uopc === uopLD
+  // IQT_MEM, FU_MEM only say memory op this will tell the lsu its a load and not a store 
+  io.rrd_uop.ctrl.is_load := io.rrd_uop.uopc === uopLD || io.rrd_uop.uopc === uopSAFE_LD 
   io.rrd_uop.ctrl.is_sta  := io.rrd_uop.uopc === uopSTA || io.rrd_uop.uopc === uopAMO_AG
   io.rrd_uop.ctrl.is_std  := io.rrd_uop.uopc === uopSTD || (io.rrd_uop.ctrl.is_sta && io.rrd_uop.lrs2_rtype === RT_FIX)
 
+ // for LR_D and LR_W
   when (io.rrd_uop.uopc === uopAMO_AG || (io.rrd_uop.uopc === uopLD && io.rrd_uop.mem_cmd === M_XLR)) {
     io.rrd_uop.imm_packed := 0.U
   }
