@@ -1291,9 +1291,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   }
 
   val dmem_resp_fired    = WireInit(widthMap(w => false.B))
-  // true when port 0 is doing an immediate STQ-forward writeback this cycle;
-  // prevents the deferred WB from clobbering it (Chisel last-write-wins)
-  val stq_forward_fired  = WireInit(false.B)
+  val stq_forward_fired  = WireInit(widthMap(w => false.B))
 
   for (w <- 0 until memWidth) {
     // Handle nacks
@@ -1404,7 +1402,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
           ldq(f_idx).bits.forward_stq_idx  := wb_forward_stq_idx(w)
           ldq(f_idx).bits.debug_wb_data    := loadgen.data
         } .otherwise {
-          if (w == 0) { stq_forward_fired := true.B }
+          stq_forward_fired(w) := true.B
           io.core.exe(w).iresp.valid       := (forward_uop.dst_rtype === RT_FIX)
           io.core.exe(w).fresp.valid       := (forward_uop.dst_rtype === RT_FLT)
           io.core.exe(w).iresp.bits.uop    := forward_uop
@@ -1435,23 +1433,31 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   // FINALLY WRITEBACK: fire iresp when the oldest load reaches the
   // ROB head (commit_load_at_rob_head).  rob_bsy stays true until this fires,
   // so ROB assertions are satisfied.  Guard against same-cycle AMO responses
-  // on exe(0) by checking !dmem_resp_fired(0).
+  // by checking !dmem_resp_fired and !stq_forward_fired per port.
   //the load is the oldest instruction in the machine, all previous instructions have committed, no branch misprediction can kill it anymore
+  val slh_port_free = (0 until memWidth).map(w => !dmem_resp_fired(w) && !stq_forward_fired(w))
+  val slh_port      = PriorityEncoder(VecInit(slh_port_free).asUInt)
+  val slh_can_fire  = slh_port_free.reduce(_||_)
+
   when (ldq(ldq_head).bits.uop.uopc === uopSAFE_LD &&
-        io.core.commit_load_at_rob_head            && // the instruction at the ROB head is a load and it's ready to commit
-        ldq(ldq_head).valid                        && // the LDQ entry at the head is actually valid  and occupied
+        io.core.commit_load_at_rob_head            &&
+        ldq(ldq_head).valid                        &&
         ldq(ldq_head).bits.slh_pending             &&
-        !dmem_resp_fired(0)                        && // no cache response on port 0 this cycle
-        !stq_forward_fired) {                         // no immediate STQ-forward writeback on port 0 this cycle
-    val safe_uop   = ldq(ldq_head).bits.uop
-    val do_iresp   = safe_uop.dst_rtype === RT_FIX
-    val do_fresp   = safe_uop.dst_rtype === RT_FLT
-    io.core.exe(0).iresp.valid     := do_iresp
-    io.core.exe(0).iresp.bits.uop  := safe_uop
-    io.core.exe(0).iresp.bits.data := ldq(ldq_head).bits.slh_data
-    io.core.exe(0).fresp.valid     := do_fresp
-    io.core.exe(0).fresp.bits.uop  := safe_uop
-    io.core.exe(0).fresp.bits.data := ldq(ldq_head).bits.slh_data
+        !io.core.exception                         &&
+        slh_can_fire) {
+    val safe_uop = ldq(ldq_head).bits.uop
+    val do_iresp = safe_uop.dst_rtype === RT_FIX
+    val do_fresp = safe_uop.dst_rtype === RT_FLT
+    for (w <- 0 until memWidth) {
+      when (slh_port === w.U) {
+        io.core.exe(w).iresp.valid     := do_iresp
+        io.core.exe(w).iresp.bits.uop  := safe_uop
+        io.core.exe(w).iresp.bits.data := ldq(ldq_head).bits.slh_data
+        io.core.exe(w).fresp.valid     := do_fresp
+        io.core.exe(w).fresp.bits.uop  := safe_uop
+        io.core.exe(w).fresp.bits.data := ldq(ldq_head).bits.slh_data
+      }
+    }
     ldq(ldq_head).bits.slh_pending := false.B
   }
 
