@@ -48,7 +48,7 @@ import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.rocket
 import freechips.rocketchip.tilelink._
-import freechips.rocketchip.util.Str
+import freechips.rocketchip.util.{Str, PlusArg}
 
 import boom.v3.common._
 import boom.v3.exu.{BrUpdateInfo, Exception, FuncUnitResp, CommitSignals, ExeUnitResp}
@@ -184,6 +184,9 @@ class LDQEntry(implicit p: Parameters) extends BoomBundle()(p)
   val forward_stq_idx     = UInt(stqAddrSz.W) // Which store did we get the store-load forward from?
 
   val debug_wb_data       = UInt(xLen.W)
+
+  val slh_pending         = Bool()       // SLH: deferred writeback waiting for ROB-head commit
+  val slh_data            = UInt(xLen.W) // SLH: load result held until ROB-head writeback
 }
 
 class STQEntry(implicit p: Parameters) extends BoomBundle()(p)
@@ -208,6 +211,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
 
   val ldq = Reg(Vec(numLdqEntries, Valid(new LDQEntry)))
   val stq = Reg(Vec(numStqEntries, Valid(new STQEntry)))
+
+  
 
 
 
@@ -318,6 +323,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       ldq(ld_enq_idx).bits.order_fail      := false.B
       ldq(ld_enq_idx).bits.observed        := false.B
       ldq(ld_enq_idx).bits.forward_std_val := false.B
+      ldq(ld_enq_idx).bits.slh_pending     := false.B
 
       assert (ld_enq_idx === io.core.dis_uops(w).bits.ldq_idx, "[lsu] mismatch enq load tag.")
       assert (!ldq(ld_enq_idx).valid, "[lsu] Enqueuing uop is overwriting ldq entries")
@@ -1260,9 +1266,14 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   io.core.lxcpt.valid := r_xcpt_valid && !io.core.exception && !IsKilledByBranch(io.core.brupdate, r_xcpt.uop)
   io.core.lxcpt.bits  := r_xcpt
 
-  // Task 4: Speculatively wakeup loads 1 cycle before they come back
+  // Task 4: Speculatively wakeup loads 1 cycle before they come back -
+  //When an instruction is waiting in the issue queue for its source operands, 
+  // it watches the wakeup network for a signal saying "register X is about to be ready". 
+  // BOOM broadcasts the wakeup before the data actually arrives - 1 cycle before
+  // SUPRESS WAKEUP - rob head commit time could be tra many cycles not 1
   for (w <- 0 until memWidth) {
     io.core.spec_ld_wakeup(w).valid := enableFastLoadUse.B          &&
+                                       (mem_incoming_uop(w).uopc =/= uopSAFE_LD) &&
                                        fired_load_incoming(w)       &&
                                        !mem_incoming_uop(w).fp_val  &&
                                        mem_incoming_uop(w).pdst =/= 0.U
@@ -1285,7 +1296,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     io.core.exe(w).fresp.bits  := DontCare
   }
 
-  val dmem_resp_fired = WireInit(widthMap(w => false.B))
+  val dmem_resp_fired    = WireInit(widthMap(w => false.B))
+  val stq_forward_fired  = WireInit(widthMap(w => false.B))
 
   for (w <- 0 until memWidth) {
     // Handle nacks
@@ -1310,28 +1322,41 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
         }
       }
     }
-    // Handle the response
+    // Handle the response coming back from the cache
+
+     //iresp.valid = true → "I want to write something right now"
+    // iresp .bits.uop.pdst → "write into this box number"
+    // iresp .bits.data → "write this value"
     when (io.dmem.resp(w).valid)
     {
       when (io.dmem.resp(w).bits.uop.uses_ldq)
       {
         assert(!io.dmem.resp(w).bits.is_hella)
-        val ldq_idx = io.dmem.resp(w).bits.uop.ldq_idx
+        val ldq_idx    = io.dmem.resp(w).bits.uop.ldq_idx
         val send_iresp = ldq(ldq_idx).bits.uop.dst_rtype === RT_FIX
         val send_fresp = ldq(ldq_idx).bits.uop.dst_rtype === RT_FLT
 
-        io.core.exe(w).iresp.bits.uop  := ldq(ldq_idx).bits.uop
-        io.core.exe(w).fresp.bits.uop  := ldq(ldq_idx).bits.uop
-        io.core.exe(w).iresp.valid     := send_iresp
-        io.core.exe(w).iresp.bits.data := io.dmem.resp(w).bits.data
-        io.core.exe(w).fresp.valid     := send_fresp
-        io.core.exe(w).fresp.bits.data := io.dmem.resp(w).bits.data
-
+        // every load must write to either iresp OR fresp but never both and never neither
         assert(send_iresp ^ send_fresp)
-        dmem_resp_fired(w) := true.B
+        dmem_resp_fired(w)              := true.B
+        ldq(ldq_idx).bits.debug_wb_data := io.dmem.resp(w).bits.data
 
-        ldq(ldq_idx).bits.succeeded      := io.core.exe(w).iresp.valid || io.core.exe(w).fresp.valid
-        ldq(ldq_idx).bits.debug_wb_data  := io.dmem.resp(w).bits.data
+        // no writeback into the iresp integer register file
+        when (ldq(ldq_idx).bits.uop.uopc === uopSAFE_LD) {
+          ldq(ldq_idx).bits.slh_data    := io.dmem.resp(w).bits.data
+          ldq(ldq_idx).bits.slh_pending := true.B
+          ldq(ldq_idx).bits.succeeded   := true.B
+          //because the ROB needs to know the memory
+          //access is done in order to eventually move this load to the head
+        } .otherwise {
+          io.core.exe(w).iresp.bits.uop  := ldq(ldq_idx).bits.uop
+          io.core.exe(w).fresp.bits.uop  := ldq(ldq_idx).bits.uop
+          io.core.exe(w).iresp.valid     := send_iresp
+          io.core.exe(w).iresp.bits.data := io.dmem.resp(w).bits.data
+          io.core.exe(w).fresp.valid     := send_fresp
+          io.core.exe(w).fresp.bits.data := io.dmem.resp(w).bits.data
+          ldq(ldq_idx).bits.succeeded    := send_iresp || send_fresp
+        }
       }
         .elsewhen (io.dmem.resp(w).bits.uop.uses_stq)
       {
@@ -1348,6 +1373,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       }
     }
 
+
+  // store-to-load forwarding  (as opposed to from cache)
 
     when (dmem_resp_fired(w) && wb_forward_valid(w))
     {
@@ -1368,19 +1395,31 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
                                 wb_forward_ld_addr(w),
                                 storegen.data, false.B, coreDataBytes)
 
-      io.core.exe(w).iresp.valid := (forward_uop.dst_rtype === RT_FIX) && data_ready && live
-      io.core.exe(w).fresp.valid := (forward_uop.dst_rtype === RT_FLT) && data_ready && live
-      io.core.exe(w).iresp.bits.uop  := forward_uop
-      io.core.exe(w).fresp.bits.uop  := forward_uop
-      io.core.exe(w).iresp.bits.data := loadgen.data
-      io.core.exe(w).fresp.bits.data := loadgen.data
-
       when (data_ready && live) {
-        ldq(f_idx).bits.succeeded := data_ready
-        ldq(f_idx).bits.forward_std_val := true.B
-        ldq(f_idx).bits.forward_stq_idx := wb_forward_stq_idx(w)
-
-        ldq(f_idx).bits.debug_wb_data   := loadgen.data
+        when (ldq(f_idx).bits.uop.uopc === uopSAFE_LD) {
+          //  defer store-forwarded data to ROB-head time
+          ldq(f_idx).bits.slh_data         := loadgen.data // comes vrom stq not cache
+          ldq(f_idx).bits.slh_pending      := true.B
+          ldq(f_idx).bits.succeeded        := true.B
+          //these record which STQ entry forwarded the data for memory ordering checks
+          //uses this information later to verify that the forwarding was legal
+          // (the store didn't get killed by a branch mispredict after forwarding)
+          ldq(f_idx).bits.forward_std_val  := true.B
+          ldq(f_idx).bits.forward_stq_idx  := wb_forward_stq_idx(w)
+          ldq(f_idx).bits.debug_wb_data    := loadgen.data
+        } .otherwise {
+          stq_forward_fired(w) := true.B
+          io.core.exe(w).iresp.valid       := (forward_uop.dst_rtype === RT_FIX)
+          io.core.exe(w).fresp.valid       := (forward_uop.dst_rtype === RT_FLT)
+          io.core.exe(w).iresp.bits.uop    := forward_uop
+          io.core.exe(w).fresp.bits.uop    := forward_uop
+          io.core.exe(w).iresp.bits.data   := loadgen.data
+          io.core.exe(w).fresp.bits.data   := loadgen.data
+          ldq(f_idx).bits.succeeded        := true.B
+          ldq(f_idx).bits.forward_std_val  := true.B
+          ldq(f_idx).bits.forward_stq_idx  := wb_forward_stq_idx(w)
+          ldq(f_idx).bits.debug_wb_data    := loadgen.data
+        }
       }
     }
   }
@@ -1395,6 +1434,37 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   ).reduce(_&&_)
   when (spec_ld_succeed) {
     io.core.ld_miss := false.B
+  }
+
+  // FINALLY WRITEBACK: fire iresp when the oldest load reaches the
+  // ROB head (commit_load_at_rob_head).  rob_bsy stays true until this fires,
+  // so ROB assertions are satisfied.  Guard against same-cycle AMO responses
+  // by checking !dmem_resp_fired and !stq_forward_fired per port.
+  //the load is the oldest instruction in the machine, all previous instructions have committed, no branch misprediction can kill it anymore
+  val slh_port_free = (0 until memWidth).map(w => !dmem_resp_fired(w) && !stq_forward_fired(w))
+  val slh_port      = PriorityEncoder(VecInit(slh_port_free).asUInt)
+  val slh_can_fire  = slh_port_free.reduce(_||_)
+
+  when (ldq(ldq_head).bits.uop.uopc === uopSAFE_LD &&
+        io.core.commit_load_at_rob_head            &&
+        ldq(ldq_head).valid                        &&
+        ldq(ldq_head).bits.slh_pending             &&
+        !io.core.exception                         &&
+        slh_can_fire) {
+    val safe_uop = ldq(ldq_head).bits.uop
+    val do_iresp = safe_uop.dst_rtype === RT_FIX
+    val do_fresp = safe_uop.dst_rtype === RT_FLT
+    for (w <- 0 until memWidth) {
+      when (slh_port === w.U) {
+        io.core.exe(w).iresp.valid     := do_iresp
+        io.core.exe(w).iresp.bits.uop  := safe_uop
+        io.core.exe(w).iresp.bits.data := ldq(ldq_head).bits.slh_data
+        io.core.exe(w).fresp.valid     := do_fresp
+        io.core.exe(w).fresp.bits.uop  := safe_uop
+        io.core.exe(w).fresp.bits.data := ldq(ldq_head).bits.slh_data
+      }
+    }
+    ldq(ldq_head).bits.slh_pending := false.B
   }
 
 
@@ -1434,8 +1504,9 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       ldq(i).bits.uop.br_mask := GetNewBrMask(io.core.brupdate, ldq(i).bits.uop.br_mask)
       when (IsKilledByBranch(io.core.brupdate, ldq(i).bits.uop))
       {
-        ldq(i).valid           := false.B
-        ldq(i).bits.addr.valid := false.B
+        ldq(i).valid              := false.B
+        ldq(i).bits.addr.valid    := false.B
+        ldq(i).bits.slh_pending := false.B
       }
     }
   }
@@ -1639,11 +1710,14 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       }
     }
 
+// branch misprediction
+//  BOOM squashes all instructions that were on the wrong speculative path by invalidating their LDQ entries. 
     for (i <- 0 until numLdqEntries)
     {
       ldq(i).valid           := false.B
       ldq(i).bits.addr.valid := false.B
       ldq(i).bits.executed   := false.B
+      ldq(i).bits.slh_pending := false.B
     }
   }
 

@@ -508,8 +508,9 @@ class MemAddrCalcUnit(implicit p: Parameters)
       "FP store-data should now be going through a different unit.")
   }
 
+  //allow float safe loads
   assert (!(io.req.bits.uop.fp_val && io.req.valid && io.req.bits.uop.uopc =/=
-          uopLD && io.req.bits.uop.uopc =/= uopSTA),
+          uopLD && io.req.bits.uop.uopc =/= uopSAFE_LD && io.req.bits.uop.uopc =/= uopSTA),
           "[maddrcalc] assert we never get store data in here.")
 
   // Handle misaligned exceptions
@@ -527,11 +528,14 @@ class MemAddrCalcUnit(implicit p: Parameters)
   bkptu.io.mcontext := io.mcontext
   bkptu.io.scontext := io.scontext
 
-  val ma_ld  = io.req.valid && io.req.bits.uop.uopc === uopLD && misaligned
+
+  //so safe loads get identical exception treatment
+  val is_safe_ld = io.req.bits.uop.uopc === uopSAFE_LD
+  val ma_ld  = io.req.valid && (io.req.bits.uop.uopc === uopLD || is_safe_ld) && misaligned
   val ma_st  = io.req.valid && (io.req.bits.uop.uopc === uopSTA || io.req.bits.uop.uopc === uopAMO_AG) && misaligned
-  val dbg_bp = io.req.valid && ((io.req.bits.uop.uopc === uopLD  && bkptu.io.debug_ld) ||
+  val dbg_bp = io.req.valid && (((io.req.bits.uop.uopc === uopLD || is_safe_ld) && bkptu.io.debug_ld) ||
                                 (io.req.bits.uop.uopc === uopSTA && bkptu.io.debug_st))
-  val bp     = io.req.valid && ((io.req.bits.uop.uopc === uopLD  && bkptu.io.xcpt_ld) ||
+  val bp     = io.req.valid && (((io.req.bits.uop.uopc === uopLD || is_safe_ld) && bkptu.io.xcpt_ld) ||
                                 (io.req.bits.uop.uopc === uopSTA && bkptu.io.xcpt_st))
 
   def checkExceptions(x: Seq[(Bool, UInt)]) =

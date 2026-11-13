@@ -9,7 +9,8 @@ package object common extends
   boom.v3.common.constants.ScalarOpConstants with
   boom.v3.common.constants.ExcCauseConstants with
   boom.v3.common.constants.RISCVConstants with
-  boom.v3.common.constants.IQType
+  boom.v3.common.constants.IQType with
+  boom.v3.common.constants.BoomISAConstants
 {
 }
 
