@@ -8,6 +8,7 @@ lib
 .nfs*
 .metals/
 .vscode/
+slh-deferral-analysis.md
 tests/*.o
 tests/*.riscv
 tests/*.S
