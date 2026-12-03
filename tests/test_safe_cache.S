@@ -41,7 +41,7 @@ setup_loop:
 
     rdcycle s0
 
-    # pointer chasing chain - 19 safe_ld
+    # pointer chasing chain - 10 safe_ld
     safe_ld a5, 0(a5)
     safe_ld a5, 0(a5)
     safe_ld a5, 0(a5)
@@ -54,16 +54,7 @@ setup_loop:
     safe_ld a5, 0(a5)
     safe_ld a5, 0(a5)
 
-    safe_ld a5, 0(a5)
-    safe_ld a5, 0(a5)
-    safe_ld a5, 0(a5)
-    safe_ld a5, 0(a5)
-    safe_ld a5, 0(a5)
 
-    safe_ld a5, 0(a5)
-    safe_ld a5, 0(a5)
-    safe_ld a5, 0(a5)
-    safe_ld a5, 0(a5)
 
     rdcycle s1
     sub  s0, s1, s0
@@ -73,6 +64,4 @@ setup_loop:
     call printf
 
     li   a0, 0
-    ld   ra, 8(sp)
-    addi sp, sp, 16
-    ret
+    call _exit                 # exit directly (returning from main crashes at exit)

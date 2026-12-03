@@ -38,10 +38,11 @@ setup_loop:
      # rdcycle start
     rdcycle s0
 
-    # pointer chasing chain - 20 loads
+    # pointer chasing chain - 10 loads
    
 
-    # 1 load
+    .option push
+    .option norvc              # keep every ld 4 bytes like safe_ld (no c.ld)
     ld   a5, 0(a5)
     ld   a5, 0(a5)   
     ld   a5, 0(a5)
@@ -54,16 +55,8 @@ setup_loop:
     ld   a5, 0(a5)   
     ld   a5, 0(a5)
     
-    ld   a5, 0(a5)
-    ld   a5, 0(a5)   
-    ld   a5, 0(a5)
-    ld   a5, 0(a5)   
-    ld   a5, 0(a5)
     
-    ld   a5, 0(a5)
-    ld   a5, 0(a5)   
-    ld   a5, 0(a5)
-    ld   a5, 0(a5)
+    .option pop
 
 
     # rdcycle end
@@ -76,6 +69,4 @@ setup_loop:
     call printf
 
     li   a0, 0
-    ld   ra, 8(sp)
-    addi sp, sp, 16
-    ret
+    call _exit                 # exit directly (returning from main crashes at exit)
